@@ -102,7 +102,9 @@ test('an alumni profile cannot be claimed more than once', function () {
     $this->assertDatabaseCount('users', 1);
 });
 
-test('unmatched alumni can submit a request for administrative assistance', function () {
+test('unmatched alumni can submit a verified request for administrative assistance', function () {
+    \Illuminate\Support\Facades\Storage::fake('local');
+
     $this->get(route('alumni.registration-assistance.create'))
         ->assertOk();
 
@@ -111,12 +113,17 @@ test('unmatched alumni can submit a request for administrative assistance', func
         'email' => 'test@example.com',
         'student_number' => '2020-00123',
         'date_of_birth' => '1990-01-02',
+        'id_document_type' => 'school_id',
+        'id_document' => \Illuminate\Http\UploadedFile::fake()->image('school-id.jpg'),
+        'selfie_document' => \Illuminate\Http\UploadedFile::fake()->image('selfie-id.jpg'),
         'message' => 'Please check my alumni record.',
     ])->assertRedirect(route('alumni.registration-assistance.create'))
         ->assertSessionHas('status')
         ->assertSessionHas('reference');
 
-    expect(AlumniRegistrationAssistanceRequest::query()->first()?->status)->toBe('pending');
+    $created = AlumniRegistrationAssistanceRequest::query()->first();
+    expect($created?->status)->toBe('pending')
+        ->and($created?->tracking_code)->toStartWith('CLM-');
     $this->assertDatabaseCount('users', 0);
     $this->assertDatabaseHas('alumni_registration_logs', [
         'event' => 'assistance_requested',

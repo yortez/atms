@@ -161,6 +161,7 @@ class CreateNewUser implements CreatesNewUsers
                     'password' => $input['password'],
                 ]);
                 $existingUser->email_verified_at = Carbon::instance(now());
+                $existingUser->claimed_at = Carbon::instance(now());
                 $existingUser->save();
                 $user = $existingUser;
             } else {
@@ -172,6 +173,7 @@ class CreateNewUser implements CreatesNewUsers
                     'alumni_profile_id' => $profile->id,
                 ]);
                 $user->email_verified_at = Carbon::instance(now());
+                $user->claimed_at = Carbon::instance(now());
                 $user->save();
             }
 
@@ -280,6 +282,10 @@ class CreateNewUser implements CreatesNewUsers
 
     private function isUnclaimedPreprovisionedUser(AlumniProfile $profile, User $user): bool
     {
+        if ($user->claimed_at !== null) {
+            return false;
+        }
+
         $hasCompletedRegistration = AlumniRegistrationLog::query()
             ->where('alumni_profile_id', $profile->id)
             ->where('event', 'registration_completed')

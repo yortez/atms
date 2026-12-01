@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api;
 
+use App\Http\Controllers\AlumniRegistrationAssistanceController;
 use App\Http\Controllers\Controller;
 use App\Models\AcademicProgram;
 use App\Models\AlumniProfile;
@@ -11,19 +12,25 @@ use App\Models\Degree;
 use App\Models\ProgramDegree;
 use App\Models\Role;
 use App\Models\User;
-use App\Notifications\AlumniCredentialsReleased;
+use App\Notifications\AlumniAccountRecoveryAlert;
+use App\Notifications\AlumniClaimLinkReleased;
+use App\Notifications\AlumniMoreInfoRequested;
 use App\Services\ActivityLogger;
 use App\Services\AlumniCredentialService;
+use App\Services\ClaimRiskAssessmentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class RegistrationAssistanceController extends Controller
 {
-    public function index(Request $request): JsonResponse
+    public function index(Request $request, ClaimRiskAssessmentService $riskService): JsonResponse
     {
         $this->authorize('manageRegistrationAssistance');
 
@@ -60,7 +67,7 @@ class RegistrationAssistanceController extends Controller
             ->values();
 
         $eduRecords = AlumniStudentNumber::query()
-            ->with(['alumniProfile.user:id,alumni_profile_id,username,email', 'programDegree.program:id,code,name'])
+            ->with(['alumniProfile.user', 'alumniProfile.studentNumbers', 'programDegree.program:id,code,name'])
             ->whereIn('student_number', $studentNumbers)
             ->get()
             ->keyBy(fn (AlumniStudentNumber $rec) => Str::upper(trim($rec->student_number)));
@@ -73,20 +80,77 @@ class RegistrationAssistanceController extends Controller
             $matchedProfile = null;
 
             if ($edu === null) {
-                $matchedProfile = $this->findMatchingProfile($item);
+                $matchedProfile = $riskService->findMatchingProfile($item);
                 if ($matchedProfile !== null) {
-                    $firstMatchedSn = $this->selectBestStudentNumberRecord($item, $matchedProfile);
-                    if ($firstMatchedSn !== null) {
-                        $edu = $firstMatchedSn;
-                    }
+                    $edu = $riskService->selectBestStudentNumberRecord($item, $matchedProfile);
                 }
             }
 
-            $item->setAttribute('registrar_match', $this->buildDiagnostic($item, $edu, $matchedProfile));
+            $diagnostic = $riskService->evaluateRequest($item, $edu, $matchedProfile);
+
+            $item->setAttribute('registrar_match', $diagnostic);
+            $item->setAttribute('has_id_document', $item->hasIdEvidence());
+            $item->setAttribute('has_selfie_document', $item->hasSelfieEvidence());
+            $item->setAttribute('evidence_purged', $item->evidence_purged_at !== null);
+            $item->setAttribute('is_email_verified', $item->email_verified_at !== null);
+            $item->setAttribute('claim_link_active', $item->hasActiveClaimToken());
+            $item->setAttribute('is_claimed_via_link', $item->claimed_at !== null);
         }
 
         return response()->json([
             'data' => $paginator,
+            'meta' => [
+                'can_approve_escalations' => $request->user()->hasRole('system-administrator', 'alumni-coordinator'),
+            ],
+        ]);
+    }
+
+    public function evidence(
+        Request $request,
+        AlumniRegistrationAssistanceRequest $assistanceRequest,
+        string $kind,
+        ActivityLogger $activityLogger,
+        ClaimRiskAssessmentService $riskService,
+    ): StreamedResponse {
+        $this->authorize('manageRegistrationAssistance');
+        abort_unless(in_array($kind, ['id', 'selfie'], true), 404);
+
+        $this->ensureReviewerWithinProgramScope($request->user(), $assistanceRequest);
+
+        [$edu, $matchedProfile] = $riskService->locateRegistrarRecord($assistanceRequest);
+        $diagnostic = $riskService->evaluateRequest($assistanceRequest, $edu, $matchedProfile);
+
+        if (
+            $diagnostic['escalated_to_admin']
+            && ! $request->user()->hasRole('system-administrator', 'alumni-coordinator')
+        ) {
+            abort(403, 'High-risk escalated evidence may only be viewed by an Alumni Coordinator or System Administrator.');
+        }
+
+        $disk = $assistanceRequest->id_document_disk ?: 'local';
+        $path = $kind === 'selfie'
+            ? $assistanceRequest->selfie_document_path
+            : $assistanceRequest->id_document_path;
+        $originalName = $kind === 'selfie'
+            ? ($assistanceRequest->selfie_document_original_name ?: 'selfie-verification.jpg')
+            : ($assistanceRequest->id_document_original_name ?: 'valid-id.jpg');
+
+        abort_unless(
+            filled($path)
+            && $assistanceRequest->evidence_purged_at === null
+            && Storage::disk($disk)->exists((string) $path),
+            404,
+            'Verification document not found or purged under data retention policy.',
+        );
+
+        $activityLogger->record('alumni.claim_evidence_viewed', $assistanceRequest, [
+            'evidence_kind' => $kind,
+            'tracking_code' => $assistanceRequest->tracking_code,
+        ]);
+
+        return Storage::disk($disk)->response((string) $path, $originalName, [
+            'Cache-Control' => 'no-store, no-cache, must-revalidate, private',
+            'X-Content-Type-Options' => 'nosniff',
         ]);
     }
 
@@ -94,25 +158,15 @@ class RegistrationAssistanceController extends Controller
         Request $request,
         AlumniRegistrationAssistanceRequest $assistanceRequest,
         ActivityLogger $activityLogger,
+        ClaimRiskAssessmentService $riskService,
     ): JsonResponse {
         $this->authorize('manageRegistrationAssistance');
-
-        if (
-            $request->user()->hasRole('department-coordinator')
-            && ! $request->user()->hasRole('system-administrator', 'alumni-coordinator')
-        ) {
-            if ($assistanceRequest->academic_program_id !== null) {
-                abort_unless(
-                    $request->user()->assignedPrograms()->where('academic_programs.id', $assistanceRequest->academic_program_id)->exists(),
-                    403,
-                    'You are not authorized to review assistance requests outside your assigned programs.'
-                );
-            }
-        }
+        $this->ensureReviewerWithinProgramScope($request->user(), $assistanceRequest);
 
         $data = $request->validate([
             'status' => ['required', Rule::in(['reviewed', 'needs_more_information', 'rejected'])],
             'review_note' => ['nullable', 'string', 'max:2000'],
+            'identity_verified_attestation' => ['sometimes', 'boolean'],
             'resolution_action' => [
                 'sometimes',
                 'nullable',
@@ -122,29 +176,61 @@ class RegistrationAssistanceController extends Controller
             'academic_program_id' => ['sometimes', 'nullable', 'integer', 'exists:academic_programs,id'],
             'graduation_year' => ['sometimes', 'nullable', 'integer', 'min:1950', 'max:2100'],
             'student_number' => ['sometimes', 'nullable', 'string', 'max:64'],
-            'temporary_password' => ['sometimes', 'nullable', 'string', 'min:8', 'max:100'],
-            'credential_delivery_method' => ['sometimes', 'nullable', 'string', Rule::in(['status', 'email', 'both'])],
         ]);
 
+        [$edu, $matchedProfile] = $riskService->locateRegistrarRecord($assistanceRequest);
+        $diagnostic = $riskService->evaluateRequest($assistanceRequest, $edu, $matchedProfile);
+
+        if (
+            $diagnostic['escalated_to_admin']
+            && $data['status'] === 'reviewed'
+            && ! $request->user()->hasRole('system-administrator', 'alumni-coordinator')
+        ) {
+            abort(
+                403,
+                'Already-claimed or high-risk recovery requests must be reviewed and approved by an Alumni Coordinator or System Administrator.',
+            );
+        }
+
         $resolutionAction = $data['resolution_action'] ?? ($data['status'] === 'reviewed' ? 'manual_review' : null);
+
+        if ($data['status'] === 'reviewed' && in_array($resolutionAction, ['sync_record', 'create_record', 'provision_account'], true)) {
+            if (empty($data['identity_verified_attestation'])) {
+                throw ValidationException::withMessages([
+                    'identity_verified_attestation' => 'You must confirm that you verified the applicant’s photo identification against SEAIT Registrar records before approving.',
+                ]);
+            }
+
+            if (! $assistanceRequest->hasIdEvidence()) {
+                throw ValidationException::withMessages([
+                    'status' => 'Cannot approve credentials without a Valid ID upload on file. Request more information from the applicant first.',
+                ]);
+            }
+
+            if ($diagnostic['requires_selfie'] && ! $assistanceRequest->hasSelfieEvidence()) {
+                throw ValidationException::withMessages([
+                    'status' => 'This high-risk or mismatched claim requires a Selfie holding a Valid ID before approval. Set status to "Needs More Information" so the applicant can upload one.',
+                ]);
+            }
+        }
+
         $resolvedProfileId = $assistanceRequest->resolved_alumni_profile_id;
-        $deliveryMethod = $data['credential_delivery_method'] ?? 'both';
         $releasedUsername = $assistanceRequest->released_username;
-        $releasedPassword = $assistanceRequest->released_password;
         $resolvedName = $assistanceRequest->name;
-        $shouldSendEmail = false;
+        $rawClaimToken = null;
+        $previousEmailToAlert = null;
 
         DB::transaction(function () use (
             $request,
             $assistanceRequest,
             $data,
-            $deliveryMethod,
+            $diagnostic,
             &$resolutionAction,
             &$resolvedProfileId,
             &$releasedUsername,
-            &$releasedPassword,
             &$resolvedName,
-            &$shouldSendEmail,
+            &$rawClaimToken,
+            &$previousEmailToAlert,
         ): void {
             if (! empty($data['academic_program_id'])) {
                 $assistanceRequest->academic_program_id = (int) $data['academic_program_id'];
@@ -175,60 +261,108 @@ class RegistrationAssistanceController extends Controller
                     $assistanceRequest->student_number = $studentNumber;
                 }
 
-                $customPassword = ! empty($data['temporary_password']) ? (string) $data['temporary_password'] : null;
-                $passwordToRelease = $customPassword ?? $studentNumber;
+                $existingUser = User::query()->where('alumni_profile_id', $profile->id)->first();
+                $wasActivelyClaimed = $existingUser !== null && $existingUser->isActivelyClaimedAlumni();
 
-                if ($resolutionAction === 'provision_account' || $studentNumber !== '') {
-                    $user = $this->provisionUserForProfile(
-                        $profile,
-                        $assistanceRequest->email,
-                        $profile->name,
-                        $passwordToRelease !== '' ? $passwordToRelease : 'Alumni@2026',
-                        $customPassword !== null,
-                    );
-
-                    $releasedUsername = $user->username;
-                    $releasedPassword = $passwordToRelease !== '' ? $passwordToRelease : null;
-                    $shouldSendEmail = in_array($deliveryMethod, ['email', 'both'], true)
-                        && filled($releasedUsername)
-                        && filled($releasedPassword);
+                if ($wasActivelyClaimed) {
+                    $priorEmail = Str::lower(trim((string) ($existingUser->email ?: $profile->email)));
+                    if (
+                        $priorEmail !== ''
+                        && ! Str::endsWith($priorEmail, '@alumni.local')
+                        && $priorEmail !== Str::lower(trim($assistanceRequest->email))
+                    ) {
+                        $previousEmailToAlert = $priorEmail;
+                    }
                 }
+
+                $user = $this->prepareUserForClaimLink(
+                    $profile,
+                    $assistanceRequest->email,
+                    $profile->name,
+                );
+
+                $releasedUsername = $user->username;
+                $rawClaimToken = Str::random(64);
             }
 
             $assistanceRequest->forceFill([
                 'status' => $data['status'],
+                'risk_level' => $diagnostic['risk_level'],
+                'risk_flags' => $diagnostic['risk_flags'],
                 'reviewed_by_user_id' => $request->user()->id,
                 'reviewed_at' => now(),
                 'review_note' => $data['review_note'] ?? null,
+                'identity_verified_attestation' => $data['status'] === 'reviewed'
+                    ? (bool) ($data['identity_verified_attestation'] ?? false)
+                    : false,
                 'resolution_action' => $resolutionAction,
                 'resolved_alumni_profile_id' => $resolvedProfileId,
-                'credential_delivery_method' => $data['status'] === 'reviewed' ? $deliveryMethod : null,
+                'credential_delivery_method' => $data['status'] === 'reviewed' ? 'claim_link' : null,
                 'released_username' => $releasedUsername,
-                'released_password' => $releasedPassword,
+                'released_password' => null,
+                'claim_token_hash' => $rawClaimToken !== null ? hash('sha256', $rawClaimToken) : null,
+                'claim_token_expires_at' => $rawClaimToken !== null ? now()->addHours(24) : null,
+                'claimed_at' => $rawClaimToken !== null ? null : $assistanceRequest->claimed_at,
+                'previous_email_snapshot' => $previousEmailToAlert ?? $assistanceRequest->previous_email_snapshot,
             ])->save();
         });
 
-        if ($shouldSendEmail && filled($releasedUsername) && filled($releasedPassword)) {
+        if ($rawClaimToken !== null && filled($releasedUsername)) {
+            $claimUrl = route('alumni.claim-account.show', [
+                'trackingCode' => $assistanceRequest->tracking_code,
+                'token' => $rawClaimToken,
+            ]);
+
             Notification::route('mail', $assistanceRequest->email)->notify(
-                new AlumniCredentialsReleased(
+                new AlumniClaimLinkReleased(
                     $resolvedName,
                     (string) $releasedUsername,
-                    (string) $releasedPassword,
-                    $assistanceRequest->id,
+                    $assistanceRequest->tracking_code,
+                    $claimUrl,
                     $data['review_note'] ?? null,
                 ),
             );
         }
 
+        if ($previousEmailToAlert !== null) {
+            Notification::route('mail', $previousEmailToAlert)->notify(
+                new AlumniAccountRecoveryAlert(
+                    $resolvedName,
+                    AlumniRegistrationAssistanceController::maskEmail($assistanceRequest->email),
+                    $assistanceRequest->tracking_code,
+                ),
+            );
+        }
+
+        if ($data['status'] === 'needs_more_information') {
+            $statusUrl = route('alumni.registration-assistance.create', [
+                'lookup_reference' => $assistanceRequest->tracking_code,
+                'lookup_identifier' => $assistanceRequest->email,
+            ]);
+
+            Notification::route('mail', $assistanceRequest->email)->notify(
+                new AlumniMoreInfoRequested(
+                    $assistanceRequest->name,
+                    $assistanceRequest->tracking_code,
+                    $data['review_note'] ?? null,
+                    $statusUrl,
+                ),
+            );
+        }
+
         $activityLogger->record('alumni.registration_assistance_reviewed', $assistanceRequest, [
+            'tracking_code' => $assistanceRequest->tracking_code,
             'status' => $data['status'],
+            'risk_level' => $assistanceRequest->risk_level,
+            'identity_verified_attestation' => $assistanceRequest->identity_verified_attestation,
             'resolution_action' => $resolutionAction,
             'resolved_alumni_profile_id' => $resolvedProfileId,
-            'credential_delivery_method' => $assistanceRequest->credential_delivery_method,
+            'alerted_previous_email' => $previousEmailToAlert !== null,
         ]);
 
         return response()->json(['data' => [
             'id' => $assistanceRequest->id,
+            'tracking_code' => $assistanceRequest->tracking_code,
             'status' => $assistanceRequest->status,
             'resolution_action' => $assistanceRequest->resolution_action,
             'resolved_alumni_profile_id' => $assistanceRequest->resolved_alumni_profile_id,
@@ -237,164 +371,21 @@ class RegistrationAssistanceController extends Controller
         ]]);
     }
 
-    /**
-     * @return array<string, mixed>
-     */
-    private function buildDiagnostic(
-        AlumniRegistrationAssistanceRequest $req,
-        ?AlumniStudentNumber $edu,
-        ?AlumniProfile $matchedProfile = null,
-    ): array {
-        $profile = $edu?->alumniProfile ?? $matchedProfile;
-
-        if (! $profile) {
-            return [
-                'found' => false,
-                'match_status' => 'not_found',
-                'summary' => 'No matching alumni record found in registrar records (Unimported graduate)',
-                'recommended_action' => 'create_record',
-                'profile' => null,
-            ];
-        }
-
-        $isClaimed = $profile->user !== null;
-        $reqLastName = $this->normalizeLastName($req->last_name ?: $req->name);
-        $profLastName = $this->normalizeLastName($profile->last_name ?: $profile->name);
-        $reqDob = $req->date_of_birth?->toDateString();
-        $profDob = $profile->date_of_birth?->toDateString();
-
-        $lastNameMatches = $reqLastName === $profLastName;
-        $firstNameMatches = blank($req->first_name) || blank($profile->first_name)
-            ? true
-            : Str::lower(trim((string) $req->first_name)) === Str::lower(trim((string) $profile->first_name));
-        $nameMatches = $lastNameMatches && $firstNameMatches;
-        $dobMatches = $reqDob === $profDob;
-
-        $officialProgramId = $edu?->programDegree?->program_id;
-        $programMatches = ! $req->academic_program_id || ! $officialProgramId || (int) $req->academic_program_id === (int) $officialProgramId;
-        $yearMatches = ! $req->graduation_year || ! $edu?->graduation_year || (int) $req->graduation_year === (int) $edu->graduation_year;
-
-        if ($nameMatches && $dobMatches) {
-            if (! $programMatches || ! $yearMatches) {
-                $matchStatus = 'ready_to_claim';
-                $summary = 'Identity matches registrar record (Minor program/batch year difference — verify and release credentials)';
-                $recommendedAction = 'provision_account';
-            } elseif ($isClaimed && filled($req->student_number)) {
-                $matchStatus = 'already_claimed';
-                $summary = 'Exact match · Account exists ('.($profile->user->username ?: $profile->user->email).') — ready to verify and release credentials';
-                $recommendedAction = 'provision_account';
-            } else {
-                $matchStatus = 'ready_to_claim';
-                $summary = $isClaimed
-                    ? 'Exact match with official registrar record (Account provisioned — ready to release credentials)'
-                    : 'Exact match with registrar record (Ready to provision & release credentials)';
-                $recommendedAction = 'provision_account';
-            }
-        } elseif (! $dobMatches && $lastNameMatches) {
-            $matchStatus = 'dob_mismatch';
-            $summary = "Birthdate mismatch (Official: {$profDob} vs Submitted: {$reqDob})";
-            $recommendedAction = 'sync_record';
-        } elseif ($dobMatches && ! $nameMatches) {
-            $matchStatus = 'name_mismatch';
-            $summary = "Name mismatch (Official: {$profile->name} vs Submitted: {$req->name})";
-            $recommendedAction = 'sync_record';
-        } else {
-            $matchStatus = 'multiple_mismatches';
-            $summary = "Name & Birthdate mismatch (Official: {$profile->name}, DOB {$profDob})";
-            $recommendedAction = 'sync_record';
-        }
-
-        $username = $profile->user?->username
-            ?? app(AlumniCredentialService::class)->generateBaseUsername(
-                $profile->first_name,
-                $profile->middle_name,
-                $profile->last_name,
-                $profile->name,
+    private function ensureReviewerWithinProgramScope(
+        User $reviewer,
+        AlumniRegistrationAssistanceRequest $assistanceRequest,
+    ): void {
+        if (
+            $reviewer->hasRole('department-coordinator')
+            && ! $reviewer->hasRole('system-administrator', 'alumni-coordinator')
+            && $assistanceRequest->academic_program_id !== null
+        ) {
+            abort_unless(
+                $reviewer->assignedPrograms()->where('academic_programs.id', $assistanceRequest->academic_program_id)->exists(),
+                403,
+                'You are not authorized to review assistance requests outside your assigned programs.',
             );
-
-        return [
-            'found' => true,
-            'match_status' => $matchStatus,
-            'summary' => $summary,
-            'recommended_action' => $recommendedAction,
-            'profile' => [
-                'id' => $profile->id,
-                'name' => $profile->name,
-                'first_name' => $profile->first_name,
-                'middle_name' => $profile->middle_name,
-                'last_name' => $profile->last_name,
-                'student_number' => $edu?->student_number,
-                'username' => $username,
-                'email' => $profile->email,
-                'date_of_birth' => $profDob,
-                'is_claimed' => $isClaimed,
-                'program_id' => $edu?->programDegree?->program?->id,
-                'program_code' => $edu?->programDegree?->program?->code,
-                'graduation_year' => $edu?->graduation_year,
-            ],
-        ];
-    }
-
-    private function findMatchingProfile(AlumniRegistrationAssistanceRequest $req): ?AlumniProfile
-    {
-        [$firstName, , $lastName] = filled($req->last_name) || filled($req->first_name)
-            ? [trim((string) $req->first_name), trim((string) $req->middle_name), trim((string) $req->last_name)]
-            : app(AlumniCredentialService::class)->parseFullName($req->name);
-
-        if ($lastName === '' && $req->name === '') {
-            return null;
         }
-
-        $baseQuery = fn () => AlumniProfile::query()
-            ->with(['user:id,alumni_profile_id,username,email', 'educationRecords.programDegree.program:id,code,name']);
-
-        if ($firstName !== '' && $lastName !== '') {
-            $match = $baseQuery()
-                ->where(function ($query) use ($firstName, $lastName, $req): void {
-                    $query->where(function ($sub) use ($firstName, $lastName): void {
-                        $sub->whereRaw('LOWER(last_name) = ?', [Str::lower($lastName)])
-                            ->whereRaw('LOWER(first_name) = ?', [Str::lower($firstName)]);
-                    })->orWhereRaw('LOWER(name) = ?', [Str::lower(trim($req->name))]);
-                })
-                ->orderByDesc('id')
-                ->first();
-
-            if ($match !== null) {
-                return $match;
-            }
-        }
-
-        if ($lastName !== '' && $req->date_of_birth !== null) {
-            return $baseQuery()
-                ->whereRaw('LOWER(last_name) = ?', [Str::lower($lastName)])
-                ->whereDate('date_of_birth', $req->date_of_birth->toDateString())
-                ->orderByDesc('id')
-                ->first();
-        }
-
-        return null;
-    }
-
-    private function selectBestStudentNumberRecord(
-        AlumniRegistrationAssistanceRequest $req,
-        AlumniProfile $profile,
-    ): ?AlumniStudentNumber {
-        $records = AlumniStudentNumber::query()
-            ->with(['alumniProfile.user:id,alumni_profile_id,username,email', 'programDegree.program:id,code,name'])
-            ->where('alumni_profile_id', $profile->id)
-            ->orderBy('id')
-            ->get();
-
-        if ($records->isEmpty()) {
-            return null;
-        }
-
-        return $records->first(function (AlumniStudentNumber $rec) use ($req): bool {
-            $programMatches = ! $req->academic_program_id || (int) $rec->programDegree?->program_id === (int) $req->academic_program_id;
-            $yearMatches = ! $req->graduation_year || (int) $rec->graduation_year === (int) $req->graduation_year;
-
-            return $programMatches && $yearMatches;
-        }) ?? $records->first();
     }
 
     private function resolveAlumniProfile(
@@ -402,6 +393,7 @@ class RegistrationAssistanceController extends Controller
         string $resolutionAction,
         int $actorUserId,
     ): AlumniProfile {
+        $riskService = app(ClaimRiskAssessmentService::class);
         $normalizedSn = filled($req->student_number) ? Str::upper(trim((string) $req->student_number)) : '';
         $existingEdu = $normalizedSn !== ''
             ? AlumniStudentNumber::query()->with('alumniProfile')->where('student_number', $normalizedSn)->first()
@@ -415,10 +407,11 @@ class RegistrationAssistanceController extends Controller
             [$firstName, $middleName, $lastName] = app(AlumniCredentialService::class)->parseFullName($req->name);
         }
 
-        $profile = $existingEdu?->alumniProfile ?? $this->findMatchingProfile($req);
+        $profile = $existingEdu?->alumniProfile ?? $riskService->findMatchingProfile($req);
 
         if ($profile !== null) {
-            if (in_array($resolutionAction, ['sync_record', 'provision_account'], true)) {
+            // Only overwrite official Registrar name / DOB when reviewer explicitly selects sync_record
+            if ($resolutionAction === 'sync_record') {
                 $profile->forceFill([
                     'name' => $req->name,
                     'first_name' => $firstName !== '' ? $firstName : $profile->first_name,
@@ -427,6 +420,11 @@ class RegistrationAssistanceController extends Controller
                     'email' => $req->email,
                     'date_of_birth' => $req->date_of_birth->toDateString(),
                 ])->save();
+            } elseif (
+                $resolutionAction === 'provision_account'
+                && (blank($profile->email) || Str::endsWith(Str::lower($profile->email), '@alumni.local'))
+            ) {
+                $profile->forceFill(['email' => $req->email])->save();
             }
 
             if ($normalizedSn !== '' && ! $profile->studentNumbers()->where('student_number', $normalizedSn)->exists()) {
@@ -444,7 +442,6 @@ class RegistrationAssistanceController extends Controller
             return $profile;
         }
 
-        // Create official AlumniProfile + AlumniStudentNumber record
         $profile = AlumniProfile::create([
             'name' => $req->name,
             'first_name' => $firstName,
@@ -510,17 +507,20 @@ class RegistrationAssistanceController extends Controller
         return $offering->id;
     }
 
-    private function provisionUserForProfile(
+    /**
+     * Ensures a User record with an assigned username exists for the profile without setting a predictable plaintext password.
+     * The graduate sets their own password privately using the 24-hour signed activation link.
+     */
+    private function prepareUserForClaimLink(
         AlumniProfile $profile,
         string $email,
         string $name,
-        string $rawPassword,
-        bool $overwritePassword = false,
     ): User {
         $credentialService = app(AlumniCredentialService::class);
+        $normalizedEmail = Str::lower(trim($email));
+
         $existingByProfile = User::query()->where('alumni_profile_id', $profile->id)->first();
         if ($existingByProfile) {
-            $dirty = false;
             if (blank($existingByProfile->username)) {
                 $existingByProfile->username = $credentialService->generateUniqueUsername(
                     $profile->first_name,
@@ -529,13 +529,6 @@ class RegistrationAssistanceController extends Controller
                     $profile->name,
                     $existingByProfile->id,
                 );
-                $dirty = true;
-            }
-            if ($overwritePassword) {
-                $existingByProfile->password = $rawPassword;
-                $dirty = true;
-            }
-            if ($dirty) {
                 $existingByProfile->save();
             }
 
@@ -550,8 +543,12 @@ class RegistrationAssistanceController extends Controller
             return $existingByProfile;
         }
 
-        $user = User::query()->where('email', Str::lower(trim($email)))->first();
+        $user = User::query()->where('email', $normalizedEmail)->whereNull('alumni_profile_id')->first();
         if (! $user) {
+            $emailToAssign = User::withTrashed()->where('email', $normalizedEmail)->exists()
+                ? Str::lower(Str::random(10)).'@alumni.local'
+                : $normalizedEmail;
+
             $user = new User([
                 'name' => $name,
                 'username' => $credentialService->generateUniqueUsername(
@@ -560,8 +557,8 @@ class RegistrationAssistanceController extends Controller
                     $profile->last_name,
                     $profile->name,
                 ),
-                'email' => Str::lower(trim($email)),
-                'password' => $rawPassword,
+                'email' => $emailToAssign,
+                'password' => Str::random(48),
                 'alumni_profile_id' => $profile->id,
             ]);
             $user->email_verified_at = now();
@@ -589,13 +586,5 @@ class RegistrationAssistanceController extends Controller
         ]);
 
         return $user;
-    }
-
-    private function normalizeLastName(string $name): string
-    {
-        $parts = preg_split('/\s+/', trim($name)) ?: [];
-        $last = $parts ? (string) end($parts) : $name;
-
-        return Str::lower(trim($last));
     }
 }

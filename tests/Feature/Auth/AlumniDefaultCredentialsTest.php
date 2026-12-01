@@ -165,7 +165,10 @@ test('pre-provisioned alumni account can be claimed via registration to set pers
     $this->assertGuest('web');
 });
 
-test('registration assistance provision_account defaults password to student number and assigns generated username', function () {
+test('registration assistance provision_account assigns generated username and issues 24h claim link without setting predictable password', function () {
+    \Illuminate\Support\Facades\Storage::fake('local');
+    \Illuminate\Support\Facades\Notification::fake();
+
     $admin = User::factory()->create(['email_verified_at' => now()]);
     $role = Role::firstOrCreate(['name' => 'system-administrator'], ['label' => 'System Administrator']);
     $admin->roles()->syncWithoutDetaching([$role->id => ['created_at' => now()]]);
@@ -175,21 +178,35 @@ test('registration assistance provision_account defaults password to student num
     $assistance = AlumniRegistrationAssistanceRequest::create([
         'name' => 'Clarisse A. Dela Cruz',
         'email' => 'clarisse.assist@example.com',
+        'email_verified_at' => now(),
         'date_of_birth' => '1999-05-14',
         'student_number' => '2022-00888',
         'graduation_year' => 2026,
         'status' => 'pending',
     ]);
 
+    $idPath = UploadedFile::fake()->image('id.jpg')->store("claim-evidence/{$assistance->tracking_code}", 'local');
+    $selfiePath = UploadedFile::fake()->image('selfie.jpg')->store("claim-evidence/{$assistance->tracking_code}", 'local');
+    $assistance->forceFill([
+        'id_document_type' => 'school_id',
+        'id_document_disk' => 'local',
+        'id_document_path' => $idPath,
+        'selfie_document_path' => $selfiePath,
+    ])->save();
+
     $this->patchJson("/api/registration-assistance/{$assistance->id}", [
         'status' => 'reviewed',
+        'identity_verified_attestation' => true,
         'resolution_action' => 'provision_account',
     ])->assertOk();
 
+    $assistance->refresh();
     $user = User::query()->where('email', 'clarisse.assist@example.com')->first();
 
     expect($user)->not->toBeNull()
         ->and($user->username)->toBe('dela_cruz_c')
-        ->and(Hash::check('2022-00888', $user->password))->toBeTrue()
+        ->and(Hash::check('2022-00888', $user->password))->toBeFalse()
+        ->and($assistance->released_password)->toBeNull()
+        ->and($assistance->hasActiveClaimToken())->toBeTrue()
         ->and($user->hasRole('alumni'))->toBeTrue();
 });

@@ -291,11 +291,14 @@ export type JobApplication = {
 
 export type RegistrationAssistanceRequest = {
     id: number;
+    tracking_code: string;
     name: string;
     first_name?: string | null;
     middle_name?: string | null;
     last_name?: string | null;
     email: string;
+    email_verified_at?: string | null;
+    is_email_verified?: boolean;
     date_of_birth: string;
     student_number: string | null;
     academic_program_id: number | null;
@@ -306,11 +309,25 @@ export type RegistrationAssistanceRequest = {
         name: string;
     } | null;
     message: string | null;
+    id_document_type?: string | null;
+    id_document_original_name?: string | null;
+    id_document_mime_type?: string | null;
+    selfie_document_original_name?: string | null;
+    selfie_document_mime_type?: string | null;
+    has_id_document?: boolean;
+    has_selfie_document?: boolean;
+    evidence_purged?: boolean;
     status: 'pending' | 'reviewed' | 'needs_more_information' | 'rejected';
+    risk_level?: 'low' | 'elevated' | 'high_escalation';
+    risk_flags?: string[] | null;
+    identity_verified_attestation?: boolean;
     resolution_action?: 'sync_record' | 'create_record' | 'provision_account' | 'manual_review' | null;
     resolved_alumni_profile_id?: number | null;
-    credential_delivery_method?: 'status' | 'email' | 'both' | null;
+    credential_delivery_method?: 'claim_link' | 'status' | 'email' | 'both' | null;
     released_username?: string | null;
+    claim_link_active?: boolean;
+    is_claimed_via_link?: boolean;
+    previous_email_snapshot?: string | null;
     created_at: string;
     reviewed_at: string | null;
     reviewed_by?: {
@@ -329,6 +346,12 @@ export type RegistrationAssistanceRequest = {
         | 'multiple_mismatches';
         summary: string;
         recommended_action: 'create_record' | 'sync_record' | 'provision_account' | 'manual_review';
+        risk_level?: 'low' | 'elevated' | 'high_escalation';
+        risk_flags?: string[];
+        requires_selfie?: boolean;
+        selfie_reason?: string | null;
+        escalated_to_admin?: boolean;
+        email_matches_masterlist?: boolean;
         profile: {
             id: number;
             name: string;
@@ -340,6 +363,7 @@ export type RegistrationAssistanceRequest = {
             email: string;
             date_of_birth: string | null;
             is_claimed: boolean;
+            is_preprovisioned?: boolean;
             program_id?: number | null;
             program_code?: string | null;
             graduation_year?: number | null;

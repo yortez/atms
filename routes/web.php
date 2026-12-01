@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\AlumniClaimActivationController;
 use App\Http\Controllers\AlumniRegistrationAssistanceController;
 use App\Http\Controllers\PublicPortalController;
 use App\Http\Controllers\Api\AcademicCatalogController;
@@ -25,9 +26,31 @@ Route::inertia('/preview', 'preview')->name('preview');
 
 Route::get('/alumni/registration-assistance', [AlumniRegistrationAssistanceController::class, 'create'])
     ->name('alumni.registration-assistance.create');
+Route::post('/alumni/registration-assistance/send-otp', [AlumniRegistrationAssistanceController::class, 'sendOtp'])
+    ->middleware('throttle:6,1')
+    ->name('alumni.registration-assistance.send-otp');
+Route::post('/alumni/registration-assistance/verify-otp', [AlumniRegistrationAssistanceController::class, 'verifyOtp'])
+    ->middleware('throttle:10,1')
+    ->name('alumni.registration-assistance.verify-otp');
+Route::post('/alumni/registration-assistance/precheck', [AlumniRegistrationAssistanceController::class, 'precheck'])
+    ->middleware('throttle:10,1')
+    ->name('alumni.registration-assistance.precheck');
 Route::post('/alumni/registration-assistance', [AlumniRegistrationAssistanceController::class, 'store'])
     ->middleware('throttle:5,1')
     ->name('alumni.registration-assistance.store');
+Route::post('/alumni/registration-assistance/upload-evidence', [AlumniRegistrationAssistanceController::class, 'uploadAdditionalEvidence'])
+    ->middleware('throttle:5,1')
+    ->name('alumni.registration-assistance.upload-evidence');
+Route::post('/alumni/registration-assistance/resend-claim-link', [AlumniRegistrationAssistanceController::class, 'resendClaimLink'])
+    ->middleware('throttle:3,1')
+    ->name('alumni.registration-assistance.resend-claim-link');
+
+Route::get('/alumni/claim-account/{trackingCode}', [AlumniClaimActivationController::class, 'show'])
+    ->middleware('throttle:15,1')
+    ->name('alumni.claim-account.show');
+Route::post('/alumni/claim-account/{trackingCode}', [AlumniClaimActivationController::class, 'store'])
+    ->middleware('throttle:5,1')
+    ->name('alumni.claim-account.store');
 
 Route::post('/api/auth/token', [ApiTokenController::class, 'store'])
     ->middleware('throttle:5,1')
@@ -138,6 +161,8 @@ Route::prefix('api')->middleware(['auth:sanctum', 'verified', 'ability:api', Ens
         ->name('api.notifications.read');
     Route::get('/registration-assistance', [RegistrationAssistanceController::class, 'index'])
         ->name('api.registration-assistance.index');
+    Route::get('/registration-assistance/{assistanceRequest}/evidence/{kind}', [RegistrationAssistanceController::class, 'evidence'])
+        ->name('api.registration-assistance.evidence');
     Route::patch('/registration-assistance/{assistanceRequest}', [RegistrationAssistanceController::class, 'update'])
         ->name('api.registration-assistance.update');
     Route::get('/activity-logs', [ActivityLogController::class, 'index'])->name('api.activity-logs.index');

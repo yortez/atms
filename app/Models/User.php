@@ -29,6 +29,7 @@ use Laravel\Sanctum\HasApiTokens;
  * @property string $email
  * @property int|null $alumni_profile_id
  * @property Carbon|null $email_verified_at
+ * @property Carbon|null $claimed_at
  * @property Carbon|null $suspended_at
  * @property string $password
  * @property string|null $two_factor_secret
@@ -38,7 +39,7 @@ use Laravel\Sanctum\HasApiTokens;
  * @property Carbon|null $created_at
  * @property Carbon|null $updated_at
  */
-#[Fillable(['name', 'username', 'email', 'password', 'alumni_profile_id'])]
+#[Fillable(['name', 'username', 'email', 'password', 'alumni_profile_id', 'claimed_at'])]
 #[Hidden(['password', 'two_factor_secret', 'two_factor_recovery_codes', 'remember_token', 'avatar_path'])]
 class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
 {
@@ -141,6 +142,30 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
         return false;
     }
 
+    public function isActivelyClaimedAlumni(): bool
+    {
+        if ($this->claimed_at !== null) {
+            return true;
+        }
+
+        if ($this->alumni_profile_id) {
+            $hasCompletedRegistration = AlumniRegistrationLog::query()
+                ->where('alumni_profile_id', $this->alumni_profile_id)
+                ->where('event', 'registration_completed')
+                ->exists();
+
+            if ($hasCompletedRegistration) {
+                return true;
+            }
+
+            if ($this->alumniProfile?->isComplete()) {
+                return true;
+            }
+        }
+
+        return ! $this->hasDefaultAlumniPassword();
+    }
+
     public function clearReleasedAssistancePasswords(): void
     {
         AlumniRegistrationAssistanceRequest::query()
@@ -163,6 +188,7 @@ class User extends Authenticatable implements MustVerifyEmail, PasskeyUser
     {
         return [
             'email_verified_at' => 'datetime',
+            'claimed_at' => 'datetime',
             'password' => 'hashed',
             'suspended_at' => 'datetime',
             'two_factor_confirmed_at' => 'datetime',
