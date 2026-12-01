@@ -2,12 +2,9 @@ import { Link } from '@inertiajs/react';
 import {
     ArrowLeft,
     CheckCircle2,
-    Moon,
     ShieldCheck,
     Sparkles,
-    Sun,
 } from 'lucide-react';
-import { useAppearance } from '@/hooks/use-appearance';
 import { home } from '@/routes';
 import type { AuthLayoutProps } from '@/types';
 
@@ -16,13 +13,6 @@ export default function AuthSimpleLayout({
     title,
     description,
 }: AuthLayoutProps) {
-    const { resolvedAppearance, updateAppearance } = useAppearance();
-    const isDark = resolvedAppearance === 'dark';
-
-    const toggleTheme = () => {
-        updateAppearance(isDark ? 'light' : 'dark');
-    };
-
     return (
         <div className="flex min-h-svh flex-col bg-[#F5F4EE] font-sans text-zinc-900 antialiased transition-colors duration-200 selection:bg-[#E47818] selection:text-white dark:bg-[#0E1406] dark:text-[#F5F4EE]">
             {/* Top Institutional Header */}
@@ -55,30 +45,9 @@ export default function AuthSimpleLayout({
                     </Link>
 
                     <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-                        <button
-                            type="button"
-                            onClick={toggleTheme}
-                            aria-label={
-                                isDark
-                                    ? 'Switch to light mode'
-                                    : 'Switch to dark mode'
-                            }
-                            title={
-                                isDark
-                                    ? 'Switch to Light Mode'
-                                    : 'Switch to Dark Mode'
-                            }
-                            className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-zinc-200/80 bg-zinc-100/80 text-zinc-700 transition hover:border-[#E47818]/40 hover:text-[#E47818] dark:border-white/15 dark:bg-zinc-800/80 dark:text-orange-400"
-                        >
-                            {isDark ? (
-                                <Sun className="size-4" />
-                            ) : (
-                                <Moon className="size-4" />
-                            )}
-                        </button>
                         <Link
                             href={home()}
-                            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 font-heading text-xs font-bold text-zinc-800 shadow-2xs transition hover:border-[#E47818] hover:text-[#E47818] sm:px-3.5 dark:border-white/15 dark:bg-white/5 dark:text-white dark:hover:border-orange-400/50"
+                            className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 font-heading text-xs font-bold text-zinc-800 shadow-2xs transition hover:border-[#E47818] hover:text-[#E47818] sm:px-3.5"
                         >
                             <ArrowLeft className="size-3.5 text-[#E47818]" />
                             <span>Public Portal</span>

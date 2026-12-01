@@ -169,3 +169,34 @@ test('employer partner can register directly from the public registration page a
     expect($employer->verification_status)->toBe('pending');
     expect($employer->users()->whereKey($user->id)->exists())->toBeTrue();
 });
+
+test('dark appearance cookie applies only on the public portal and is excluded on other pages', function () {
+    $user = User::factory()->create([
+        'email_verified_at' => now(),
+    ]);
+
+    $publicPortalResponse = $this->withUnencryptedCookie('appearance', 'dark')
+        ->get(route('home'))
+        ->assertOk();
+
+    expect($publicPortalResponse->getContent())->toMatch('/<html[^>]*class="[^"]*\bdark\b[^"]*"/');
+
+    $loginResponse = $this->withUnencryptedCookie('appearance', 'dark')
+        ->get(route('login'))
+        ->assertOk();
+
+    expect($loginResponse->getContent())->not->toMatch('/<html[^>]*class="[^"]*\bdark\b[^"]*"/');
+
+    $assistanceResponse = $this->withUnencryptedCookie('appearance', 'dark')
+        ->get(route('alumni.registration-assistance.create'))
+        ->assertOk();
+
+    expect($assistanceResponse->getContent())->not->toMatch('/<html[^>]*class="[^"]*\bdark\b[^"]*"/');
+
+    $dashboardResponse = $this->actingAs($user)
+        ->withUnencryptedCookie('appearance', 'dark')
+        ->get(route('dashboard'))
+        ->assertOk();
+
+    expect($dashboardResponse->getContent())->not->toMatch('/<html[^>]*class="[^"]*\bdark\b[^"]*"/');
+});

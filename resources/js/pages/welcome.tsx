@@ -36,8 +36,11 @@ import {
     Wrench,
     X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { useAppearance } from '@/hooks/use-appearance';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+    setPublicPortalAppearanceScope,
+    useAppearance,
+} from '@/hooks/use-appearance';
 import { login } from '@/routes';
 import type { Auth } from '@/types/auth';
 
@@ -311,6 +314,14 @@ export default function Welcome({
     const toggleTheme = () => {
         updateAppearance(isDark ? 'light' : 'dark');
     };
+
+    useLayoutEffect(() => {
+        setPublicPortalAppearanceScope(true);
+
+        return () => {
+            setPublicPortalAppearanceScope(false);
+        };
+    }, []);
 
     const stats: Required<PublicStats> = {
         graduates_count: publicStats?.graduates_count ?? 0,

@@ -23,7 +23,7 @@ const sidebarNavItems: (NavItem & { description: string })[] = [
     },
     {
         title: 'Appearance',
-        description: 'Light, dark, or system theme',
+        description: 'Institutional light theme',
         href: editAppearance(),
         icon: Palette,
     },

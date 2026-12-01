@@ -1,14 +1,29 @@
+@php
+    $isPublicPortal = ($page['component'] ?? null) === 'welcome';
+@endphp
 <!DOCTYPE html>
-<html lang="{{ str_replace('_', '-', app()->getLocale()) }}">
+<html lang="{{ str_replace('_', '-', app()->getLocale()) }}" @class(['dark' => $isPublicPortal && ($appearance ?? 'light') === 'dark'])>
     <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
 
-        {{-- Force light theme across the institutional portal --}}
+        {{-- Apply saved appearance on the public portal; force light theme on all other pages --}}
         <script>
             (function() {
-                document.documentElement.classList.remove('dark');
-                document.documentElement.style.colorScheme = 'light';
+                const isPublicPortal = @json($isPublicPortal);
+
+                if (!isPublicPortal) {
+                    document.documentElement.classList.remove('dark');
+                    document.documentElement.style.colorScheme = 'light';
+                    return;
+                }
+
+                const stored = localStorage.getItem('appearance') || '{{ $appearance ?? "light" }}';
+                const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+                const isDark = stored === 'dark' || (stored === 'system' && prefersDark);
+
+                document.documentElement.classList.toggle('dark', isDark);
+                document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
             })();
         </script>
 
